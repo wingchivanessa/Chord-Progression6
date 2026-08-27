@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>AI 手勢音樂伴奏系統</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <style>
+        * { box-sizing: border-box; }
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100vw;
+            height: 100vh;
+            background: #000;
+            color: #fff;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            overflow: hidden;
+        }
+        #container {
+            position: relative;
+            width: 100%;
+            height: 100%;
+        }
+        video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1);
+        }
+        canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+        }
+        #ui-overlay {
+            position: absolute;
+            top: 15px;
+            left: 15px;
+            z-index: 5;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            pointer-events: none;
+        }
+        .status-card {
+            background: rgba(0, 0, 0, 0.75);
+            backdrop-filter: blur(10px);
+            padding: 12px 16px;
+            border-radius: 14px;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            width: 270px;
+        }
+        .status-title { font-size: 0.8rem; color: #aaa; margin-bottom: 2px; }
+        .status-value { font-size: 1.5rem; font-weight: bold; color: #FFD700; }
+        
+        .chord-grid {
+            display: flex;
+            gap: 10px;
+            width: 270px;
+        }
+        .chord-box {
+            flex: 1;
+            height: 60px;
+            background: rgba(0, 0, 0, 0.75);
+            backdrop-filter: blur(8px);
+            border: 2px solid rgba(255, 255, 255, 0.3);
+            border-radius: 12px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 1.5rem;
+            font-weight: bold;
+            color: #fff;
+            transition: background 0.15s, border-color 0.15s, transform 0.15s;
+        }
+        .chord-box.active {
+            background: rgba(76, 175, 80, 0.9);
+            border-color: #FFFFFF;
+            transform: scale(1.05);
+            box-shadow: 0 0 15px rgba(76, 175, 80, 0.8);
+        }
+
+        #start-btn {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            padding: 18px 36px;
+            font-size: 1.2rem;
+            font-weight: bold;
+            background: #2196F3;
+            color: white;
+            border: none;
+            border-radius: 30px;
+            cursor: pointer;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.6);
+            z-index: 10;
+        }
+    </style>
+</head>
+<body>
+
+<div id="container">
+    <video id="webcam" playsinline></video>
+    <canvas id="output_canvas"></canvas>
+    
+    <div id="ui-overlay">
+        <div class="status-card">
+            <div class="status-title">選取調性 (Key)</div>
+            <div id="current-key" class="status-value">請出示左手手勢...</div>
+            <div style="font-size: 0.75rem; color: #ddd; margin-top: 4px;">
+                👍🏻 = C Major | ✋🏻 = G Major | ☝🏻 = F Major
+            </div>
+        </div>
+
+        <div class="chord-grid">
+            <div class="chord-box" data-label="Ⅰ">Ⅰ</div>
+            <div class="chord-box" data-label="Ⅳ">Ⅳ</div>
+            <div class="chord-box" data-label="V">V</div>
+        </div>
+    </div>
+
+    <button id="start-btn">點擊開啟鏡頭與聲音</button>
+</div>
+
+<script>
+// --- AudioContext 音效系統 ---
+let audioCtx = null;
+
+function initAndUnlockAudio() {
+    if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+    }
+    const buffer = audioCtx.createBuffer(1, 1, 22050);
+    const source = audioCtx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(audioCtx.destination);
+    source.start(0);
+}
+
+// 音階頻率表
+const NOTES = {
+    'C3': 130.81, 'D3': 146.83, 'E3': 164.81, 'F3': 174.61, 
+    'F#3': 185.00, 'Gb3': 185.00, 
+    'G3': 196.00, 'A3': 220.00, 
+    'A#3': 233.08, 'Bb3': 233.08, 
+    'B3': 246.94,
+    'C4': 261.63, 'D4': 293.66, 'E4': 329.63, 'F4': 349.23, 
+    'F#4': 369.99, 'Gb4': 369.99, 
+    'G4': 392.00, 'A4': 440.00, 
+    'A#4': 466.16, 'Bb4': 466.16, 
+    'B4': 493.88
+};
+
+// 指定音高對應表
+const CHORD_MAPPINGS = {
+    'C': {
+        'Ⅰ':  [NOTES['C3'], NOTES['E3'], NOTES['G3'], NOTES['E3']],  
+        'Ⅳ': [NOTES['F3'], NOTES['A3'], NOTES['C4'], NOTES['A3']],  
+        'V':  [NOTES['G3'], NOTES['B3'], NOTES['D4'], NOTES['B3']]   
+    },
+    'G': {
+        'Ⅰ':  [NOTES['G3'], NOTES['B3'], NOTES['D4'], NOTES['B3']],  
+        'Ⅳ': [NOTES['C4'], NOTES['E4'], NOTES['G4'], NOTES['C4']],  
+        'V':  [NOTES['D4'], NOTES['F#4'], NOTES['A4'], NOTES['F#4']] 
+    },
+    'F': {
+        'Ⅰ':  [NOTES['F3'], NOTES['A3'], NOTES['C4'], NOTES['A3']],  
+        'Ⅳ': [NOTES['Bb3'], NOTES['D4'], NOTES['F4'], NOTES['D4']], 
+        'V':  [NOTES['C4'], NOTES['E4'], NOTES['G4'], NOTES['C4']]   
+    }
+};
+
+function playPianoNote(freq, time) {
+    if (!audioCtx) return;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, time);
+
+    gain.gain.setValueAtTime(0.001, time);
+    gain.gain.linearRampToValueAtTime(0.5, time + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, time + 0.8);
+
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    osc.start(time);
+    osc.stop(time + 0.8);
+}
+
+function play4BeatArpeggio(freqArray) {
+    initAndUnlockAudio();
+    const now = audioCtx.currentTime;
+    freqArray.forEach((freq, index) => {
+        playPianoNote(freq, now + index * 0.28); 
+    });
+}
+
+// --- 狀態變數 ---
+let currentKey = null; 
+let lastTriggeredZone = null;
+
+const videoElement = document.getElementById('webcam');
+const canvasElement = document.getElementById('output_canvas');
+const canvasCtx = canvasElement.getContext('2d');
+const keyDisplay = document.getElementById('current-key');
+const chordBoxes = document.querySelectorAll('.chord-box');
+
+function resizeCanvas() {
+    canvasElement.width = window.innerWidth;
+    canvasElement.height = window.innerHeight;
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+const HAND_CONNECTIONS = [
+    [0,1],[1,2],[2,3],[3,4],        
+    [0,5],[5,6],[6,7],[7,8],        
+    [5,9],[9,10],[10,11],[11,12],   
+    [9,13],[13,14],[14,15],[15,16], 
+    [13,17],[17,18],[18,19],[19,20],[0,17] 
+];
+
+function drawLeftSkeleton(landmarks) {
+    HAND_CONNECTIONS.forEach(([i, j]) => {
+        canvasCtx.beginPath();
+        canvasCtx.moveTo(landmarks[i].x, landmarks[i].y);
+        canvasCtx.lineTo(landmarks[j].x, landmarks[j].y);
+        canvasCtx.strokeStyle = '#00E5FF';
+        canvasCtx.lineWidth = 3;
+        canvasCtx.stroke();
+    });
+    landmarks.forEach(pt => {
+        canvasCtx.beginPath();
+        canvasCtx.arc(pt.x, pt.y, 5, 0, 2 * Math.PI);
+        canvasCtx.fillStyle = '#00B0FF';
+        canvasCtx.fill();
+    });
+}
+
+function detectLeftGesture(landmarks) {
+    const thumbTip = landmarks[4], thumbMcp = landmarks[2];
+    const indexTip = landmarks[8], indexPip = landmarks[6];
+    const middleTip = landmarks[12], middlePip = landmarks[10];
+    const ringTip = landmarks[16], ringPip = landmarks[14];
+    const pinkyTip = landmarks[20], pinkyPip = landmarks[18];
+
+    const isIndexExt = indexTip.y < indexPip.y;
+    const isMiddleExt = middleTip.y < middlePip.y;
+    const isRingExt = ringTip.y < ringPip.y;
+    const isPinkyExt = pinkyTip.y < pinkyPip.y;
+    const isThumbUp = thumbTip.y < thumbMcp.y;
+
+    if (isThumbUp && !isIndexExt && !isMiddleExt && !isRingExt && !isPinkyExt) return 'C';
+    if (isIndexExt && isMiddleExt && isRingExt && isPinkyExt) return 'G';
+    if (isIndexExt && !isMiddleExt && !isRingExt && !isPinkyExt) return 'F';
+
+    return null;
+}
+
+function checkCollisionAndHighlight(rx, ry) {
+    let hoveredZone = null;
+    const buffer = 15; 
+
+    chordBoxes.forEach(box => {
+        const rect = box.getBoundingClientRect();
+        if (rx >= rect.left - buffer && rx <= rect.right + buffer &&
+            ry >= rect.top - buffer && ry <= rect.bottom + buffer) {
+            hoveredZone = box.dataset.label;
+            box.classList.add('active');
+        } else {
+            box.classList.remove('active');
+        }
+    });
+
+    return hoveredZone;
+}
+
+function onResults(results) {
+    canvasCtx.save();
+    canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+    let rightIndexPtScreen = null;
+
+    if (results.multiHandLandmarks && results.multiHandedness) {
+        for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+            const rawLandmarks = results.multiHandLandmarks[i];
+            const handedness = results.multiHandedness[i].label;
+
+            const screenLandmarks = rawLandmarks.map(pt => ({
+                x: (1 - pt.x) * canvasElement.width,
+                y: pt.y * canvasElement.height
+            }));
+
+            const isLeftHand = (handedness === 'Right');
+
+            if (isLeftHand) {
+                drawLeftSkeleton(screenLandmarks);
+
+                const key = detectLeftGesture(rawLandmarks);
+                if (key) {
+                    currentKey = key;
+                    keyDisplay.innerText = `${key} Major`;
+                    keyDisplay.style.color = '#4CAF50';
+                }
+            } else {
+                rightIndexPtScreen = screenLandmarks[8];
+
+                canvasCtx.beginPath();
+                canvasCtx.arc(rightIndexPtScreen.x, rightIndexPtScreen.y, 8, 0, 2 * Math.PI);
+                canvasCtx.fillStyle = '#FF3D00';
+                canvasCtx.fill();
+                canvasCtx.lineWidth = 2;
+                canvasCtx.strokeStyle = '#FFFFFF';
+                canvasCtx.stroke();
+            }
+        }
+    }
+
+    const activeZone = rightIndexPtScreen ? checkCollisionAndHighlight(rightIndexPtScreen.x, rightIndexPtScreen.y) : null;
+
+    if (currentKey && activeZone && activeZone !== lastTriggeredZone) {
+        if (CHORD_MAPPINGS[currentKey] && CHORD_MAPPINGS[currentKey][activeZone]) {
+            play4BeatArpeggio(CHORD_MAPPINGS[currentKey][activeZone]);
+        }
+    } else if (!currentKey && activeZone) {
+        keyDisplay.innerText = '請先用左手出示手勢！';
+        keyDisplay.style.color = '#FF5252';
+    }
+
+    lastTriggeredZone = activeZone;
+    canvasCtx.restore();
+}
+
+const hands = new Hands({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+});
+
+hands.setOptions({
+    maxNumHands: 2,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.4,
+    minTrackingConfidence: 0.4
+});
+
+hands.onResults(onResults);
+
+const startBtn = document.getElementById('start-btn');
+startBtn.addEventListener('click', () => {
+    initAndUnlockAudio();
+    startBtn.style.display = 'none';
+
+    const camera = new Camera(videoElement, {
+        onFrame: async () => {
+            await hands.send({ image: videoElement });
+        },
+        width: 1280,
+        height: 720
+    });
+    camera.start();
+});
+
+document.body.addEventListener('touchstart', initAndUnlockAudio, { passive: true });
+</script>
+
+</body>
+</html>
